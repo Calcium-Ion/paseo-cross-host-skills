@@ -1,12 +1,13 @@
 ---
 name: paseo-cross-host
-description: Operate multiple Paseo daemons through private host aliases and Paseo's existing remote connection support. Use when Codex needs to register, list, probe, or select Paseo hosts; inspect or manage remote agents; launch work on another host; send follow-ups; wait for or stop remote agents; manage remote workspaces, repositories, terminals, schedules, or workspace scripts; aggregate fleet state; or hand off a task with self-contained context across hosts. Do not use for ordinary same-host Paseo operations.
+description: Operate multiple Paseo daemons by discovering hosts paired in Paseo Desktop and using private aliases for additional hosts. Use when Codex needs to register, list, probe, or select Paseo hosts; inspect or manage remote agents; launch work on another host; send follow-ups; wait for or stop remote agents; manage remote workspaces, repositories, terminals, schedules, or workspace scripts; aggregate fleet state; or hand off a task with self-contained context across hosts. Do not use for ordinary same-host Paseo operations.
 ---
 
 # Paseo Cross-Host
 
-Use the bundled helper to resolve local host aliases without exposing pairing offers in prompts or
-command arguments. Treat handoff as one cross-host workflow, not as the scope of this skill.
+Use the bundled helper to discover Paseo Desktop hosts and resolve additional local aliases without
+exposing pairing offers in prompts or command arguments. Treat handoff as one cross-host workflow,
+not as the scope of this skill.
 
 Resolve `SKILL_DIR` to the absolute directory containing this file before invoking the helper; do
 not assume that a shell variable is already defined:
@@ -15,12 +16,14 @@ not assume that a shell variable is already defined:
 python3 "$SKILL_DIR/scripts/paseo_cross_host.py" <command>
 ```
 
-Never edit Paseo's bundled skills or files under an application/plugin cache.
+Never edit Paseo's bundled skills, its Desktop host registry, or files under an
+application/plugin cache.
 
 ## Route the request
 
 1. Use the ordinary Paseo skill for same-host work.
-2. Use `host` commands to manage private aliases and remote path mappings.
+2. Use `host list` to read Paseo Desktop hosts plus local aliases. Use other `host` commands for
+   private aliases, metadata overrides, and remote path mappings.
 3. Use `probe` for reachability across one or more configured hosts.
 4. Use `exec` for a Paseo command on one resolved host.
 5. Use the handoff workflow only when transferring an existing task and its decisions.
@@ -31,7 +34,14 @@ Read [operations.md](references/operations.md) before constructing cross-host co
 
 ## Resolve the host
 
-Prefer an explicitly named alias. If the user did not name one:
+List current hosts before choosing:
+
+```bash
+python3 "$SKILL_DIR/scripts/paseo_cross_host.py" host list --json
+```
+
+Hosts paired in Paseo Desktop require no duplicate registration. Prefer an explicitly named alias.
+If the user did not name one:
 
 - Use the sole configured host when exactly one exists.
 - Probe candidates when tags or task constraints identify a subset.

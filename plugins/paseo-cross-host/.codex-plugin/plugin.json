@@ -1,6 +1,6 @@
 {
   "name": "paseo-cross-host",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Operate and coordinate Paseo agents, workspaces, scripts, and task handoffs across configured hosts.",
   "author": {
     "name": "Calcium-Ion",
@@ -18,7 +18,7 @@
   "interface": {
     "displayName": "Paseo Cross-Host",
     "shortDescription": "Operate Paseo safely across paired hosts.",
-    "longDescription": "Register private host aliases, inspect remote Paseo daemons, launch and manage agents and workspaces, control workspace scripts, and hand off task context without modifying Paseo's bundled skills.",
+    "longDescription": "Discover Paseo Desktop hosts, add private host aliases when needed, inspect remote daemons, manage agents, workspaces, and scripts, and hand off task context without modifying Paseo's bundled skills.",
     "developerName": "Calcium-Ion",
     "category": "Productivity",
     "capabilities": [

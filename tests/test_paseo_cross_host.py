@@ -1,0 +1,178 @@
+from __future__ import annotations
+
+import json
+import os
+import stat
+import subprocess
+import sys
+import tempfile
+import unittest
+from pathlib import Path
+
+
+ROOT = Path(__file__).resolve().parents[1]
+SCRIPT = (
+    ROOT
+    / "plugins"
+    / "paseo-cross-host"
+    / "skills"
+    / "paseo-cross-host"
+    / "scripts"
+    / "paseo_cross_host.py"
+)
+
+
+FAKE_PASEO = """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+if args == ["--version"]:
+    print("0.2.3")
+elif len(args) == 2 and args[1] == "--help":
+    if args[0] in {"workspace", "script"}:
+        print("subcommands")
+    else:
+        print("--host --json")
+elif args == ["ls", "--global", "--json"]:
+    print(json.dumps({"agents": [{"id": "one"}, {"id": "two"}]}))
+else:
+    log_path = os.environ.get("FAKE_PASEO_LOG")
+    payload = {"args": args, "target": os.environ.get("PASEO_HOST")}
+    if log_path:
+        with open(log_path, "w", encoding="utf-8") as handle:
+            json.dump(payload, handle)
+    print(json.dumps(payload))
+"""
+
+
+class CrossHostCliTests(unittest.TestCase):
+    def setUp(self) -> None:
+        self.temp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.temp.cleanup)
+        self.base = Path(self.temp.name)
+        self.home = self.base / "config"
+        self.fake = self.base / "fake-paseo"
+        self.fake.write_text(FAKE_PASEO, encoding="utf-8")
+        self.fake.chmod(self.fake.stat().st_mode | stat.S_IXUSR)
+        self.log = self.base / "fake-log.json"
+        self.env = os.environ.copy()
+        self.env.update(
+            {
+                "PASEO_CROSS_HOST_HOME": str(self.home),
+                "PASEO_BIN": str(self.fake),
+                "FAKE_PASEO_LOG": str(self.log),
+            }
+        )
+
+    def run_cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(
+            [sys.executable, str(SCRIPT), *args],
+            check=False,
+            capture_output=True,
+            text=True,
+            env=self.env,
+        )
+
+    def add_host(
+        self, alias: str = "mac-mini", target: str = "secret-target:6767"
+    ) -> None:
+        result = self.run_cli("host", "add", alias, "--target", target, "--json")
+        self.assertEqual(result.returncode, 0, result.stderr)
+
+    def test_host_list_and_show_never_expose_inline_target(self) -> None:
+        target = "https://app.paseo.sh/#offer=super-secret"
+        self.add_host(target=target)
+
+        listed = self.run_cli("host", "list", "--json")
+        shown = self.run_cli("host", "show", "mac-mini", "--json")
+
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(shown.returncode, 0, shown.stderr)
+        self.assertNotIn(target, listed.stdout)
+        self.assertNotIn(target, shown.stdout)
+        self.assertEqual(json.loads(shown.stdout)["target_kind"], "pairing-offer")
+        if os.name != "nt":
+            mode = stat.S_IMODE((self.home / "hosts.json").stat().st_mode)
+            self.assertEqual(mode, 0o600)
+
+    def test_exec_uses_selected_target_and_redacts_output(self) -> None:
+        target = "tcp://builder:6767?password=secret"
+        self.add_host(target=target)
+
+        result = self.run_cli("exec", "mac-mini", "--", "inspect", "agent-1", "--json")
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn(target, result.stdout)
+        self.assertIn("<redacted-host-target>", result.stdout)
+        logged = json.loads(self.log.read_text(encoding="utf-8"))
+        self.assertEqual(logged["target"], target)
+        self.assertEqual(logged["args"], ["inspect", "agent-1", "--json"])
+
+    def test_exec_rejects_target_override_and_consequential_operation(self) -> None:
+        self.add_host()
+
+        override = self.run_cli("exec", "mac-mini", "--", "ls", "--host", "other:6767")
+        stop = self.run_cli("exec", "mac-mini", "--", "stop", "agent-1")
+        allowed = self.run_cli(
+            "exec",
+            "mac-mini",
+            "--allow-destructive",
+            "--",
+            "stop",
+            "agent-1",
+        )
+
+        self.assertEqual(override.returncode, 2)
+        self.assertEqual(stop.returncode, 2)
+        self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_target_file_and_probe(self) -> None:
+        pairing = self.base / "pairing.json"
+        pairing.write_text(
+            json.dumps({"url": "https://app.paseo.sh/#offer=file-secret"}),
+            encoding="utf-8",
+        )
+        added = self.run_cli(
+            "host",
+            "add",
+            "file-host",
+            "--target-file",
+            str(pairing),
+            "--json",
+        )
+        probed = self.run_cli("probe", "file-host", "--json")
+
+        self.assertEqual(added.returncode, 0, added.stderr)
+        self.assertEqual(probed.returncode, 0, probed.stderr)
+        payload = json.loads(probed.stdout)
+        self.assertTrue(payload[0]["reachable"])
+        self.assertEqual(payload[0]["agent_count"], 2)
+        self.assertNotIn("file-secret", probed.stdout)
+
+    def test_path_mapping_and_doctor(self) -> None:
+        self.add_host()
+        set_result = self.run_cli(
+            "host",
+            "path-set",
+            "mac-mini",
+            "https://github.com/example/repo.git",
+            "/srv/repo",
+        )
+        get_result = self.run_cli(
+            "host",
+            "path-get",
+            "mac-mini",
+            "https://github.com/example/repo.git",
+        )
+        doctor = self.run_cli("doctor", "--json")
+
+        self.assertEqual(set_result.returncode, 0, set_result.stderr)
+        self.assertEqual(get_result.stdout.strip(), "/srv/repo")
+        self.assertEqual(doctor.returncode, 0, doctor.stderr)
+        self.assertTrue(json.loads(doctor.stdout)["ok"])
+
+
+if __name__ == "__main__":
+    unittest.main()

@@ -1,0 +1,6 @@
+interface:
+  display_name: "Paseo Cross-Host"
+  short_description: "Operate Paseo agents and workspaces across hosts"
+  default_prompt: "Use $paseo-cross-host to list my configured hosts and run this task on the best available host."
+policy:
+  allow_implicit_invocation: true

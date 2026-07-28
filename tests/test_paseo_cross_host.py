@@ -3,6 +3,7 @@ from __future__ import annotations
 import json
 import os
 import stat
+import struct
 import subprocess
 import sys
 import tempfile
@@ -20,6 +21,56 @@ SCRIPT = (
     / "scripts"
     / "paseo_cross_host.py"
 )
+TABLE_MAGIC = bytes.fromhex("57fb808b247547db")
+
+
+def encode_varint(value: int) -> bytes:
+    encoded = bytearray()
+    while value >= 0x80:
+        encoded.append((value & 0x7F) | 0x80)
+        value >>= 7
+    encoded.append(value)
+    return bytes(encoded)
+
+
+def leveldb_block(entries: list[tuple[bytes, bytes]]) -> bytes:
+    data = bytearray()
+    restarts = []
+    for key, value in entries:
+        restarts.append(len(data))
+        data.extend(encode_varint(0))
+        data.extend(encode_varint(len(key)))
+        data.extend(encode_varint(len(value)))
+        data.extend(key)
+        data.extend(value)
+    for restart in restarts:
+        data.extend(struct.pack("<I", restart))
+    data.extend(struct.pack("<I", len(restarts)))
+    return bytes(data)
+
+
+def write_leveldb_table(
+    directory: Path, profiles: list[dict[str, object]], sequence: int = 100
+) -> None:
+    directory.mkdir(parents=True)
+    script_key = b"_file://\x00\x01@paseo:daemon-registry"
+    internal_key = script_key + ((sequence << 8) | 1).to_bytes(8, "little")
+    value = b"\x01" + json.dumps(profiles, separators=(",", ":")).encode()
+    data_block = leveldb_block([(internal_key, value)])
+    data_section = data_block + b"\x00\x00\x00\x00\x00"
+    handle = encode_varint(0) + encode_varint(len(data_block))
+    index_key = b"z" + ((sequence << 8) | 1).to_bytes(8, "little")
+    index_block = leveldb_block([(index_key, handle)])
+    index_offset = len(data_section)
+    index_section = index_block + b"\x00\x00\x00\x00\x00"
+    footer = (
+        encode_varint(0)
+        + encode_varint(0)
+        + encode_varint(index_offset)
+        + encode_varint(len(index_block))
+    )
+    footer = footer.ljust(40, b"\x00") + TABLE_MAGIC
+    (directory / "000001.ldb").write_bytes(data_section + index_section + footer)
 
 
 FAKE_PASEO = """#!/usr/bin/env python3
@@ -61,6 +112,7 @@ class CrossHostCliTests(unittest.TestCase):
         self.env.update(
             {
                 "PASEO_CROSS_HOST_HOME": str(self.home),
+                "PASEO_DESKTOP_REGISTRY": str(self.base / "missing-desktop-registry"),
                 "PASEO_BIN": str(self.fake),
                 "FAKE_PASEO_LOG": str(self.log),
             }
@@ -172,6 +224,58 @@ class CrossHostCliTests(unittest.TestCase):
         self.assertEqual(get_result.stdout.strip(), "/srv/repo")
         self.assertEqual(doctor.returncode, 0, doctor.stderr)
         self.assertTrue(json.loads(doctor.stdout)["ok"])
+
+    def test_discovers_paseo_desktop_hosts_without_copying_credentials(self) -> None:
+        desktop = self.base / "desktop-leveldb"
+        profiles = [
+            {
+                "serverId": "srv_local",
+                "label": "local-dev",
+                "connections": [
+                    {
+                        "id": "direct:localhost:6767",
+                        "type": "directTcp",
+                        "endpoint": "localhost:6767",
+                    }
+                ],
+            },
+            {
+                "serverId": "srv_remote",
+                "label": "buildbox",
+                "connections": [
+                    {
+                        "id": "relay:wss:relay.paseo.sh:443",
+                        "type": "relay",
+                        "relayEndpoint": "relay.paseo.sh:443",
+                        "useTls": True,
+                        "daemonPublicKeyB64": "dummy-public-key",
+                    }
+                ],
+            },
+        ]
+        write_leveldb_table(desktop, profiles)
+        self.env["PASEO_DESKTOP_REGISTRY"] = str(desktop)
+
+        listed = self.run_cli("host", "list", "--json")
+        executed = self.run_cli(
+            "exec", "buildbox", "--", "inspect", "agent-1", "--json"
+        )
+        mapped = self.run_cli(
+            "host", "path-set", "buildbox", "example/repo", "/srv/repo"
+        )
+
+        self.assertEqual(listed.returncode, 0, listed.stderr)
+        self.assertEqual(executed.returncode, 0, executed.stderr)
+        self.assertEqual(mapped.returncode, 0, mapped.stderr)
+        hosts = json.loads(listed.stdout)
+        self.assertEqual([host["alias"] for host in hosts], ["buildbox", "local-dev"])
+        self.assertTrue(all(host["source"] == "paseo-desktop" for host in hosts))
+        self.assertNotIn("dummy-public-key", listed.stdout)
+        logged = json.loads(self.log.read_text(encoding="utf-8"))
+        self.assertTrue(logged["target"].startswith("https://paseo.sh/#offer="))
+        saved = (self.home / "hosts.json").read_text(encoding="utf-8")
+        self.assertIn("srv_remote", saved)
+        self.assertNotIn("dummy-public-key", saved)
 
 
 if __name__ == "__main__":

@@ -18,6 +18,12 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
+from paseo_desktop_registry import (
+    DesktopRegistryError,
+    load_profiles,
+    target_from_profile,
+)
+
 
 APP_NAME = "paseo-cross-host"
 CONFIG_VERSION = 1
@@ -134,6 +140,100 @@ def _validate_alias(alias: str) -> str:
     return alias
 
 
+def _desktop_alias(label: Any, server_id: str, used: set[str]) -> str:
+    candidate = label.strip() if isinstance(label, str) else ""
+    candidate = re.sub(r"[^A-Za-z0-9._-]+", "-", candidate).strip("._-")
+    if not candidate:
+        candidate = f"host-{server_id[-8:]}"
+    candidate = candidate[:64]
+    if candidate not in used:
+        return candidate
+    suffix = f"-{server_id[-8:]}"
+    base = candidate[: 64 - len(suffix)]
+    unique = f"{base}{suffix}"
+    counter = 2
+    while unique in used:
+        marker = f"-{counter}"
+        unique = f"{base[: 64 - len(marker)]}{marker}"
+        counter += 1
+    return unique
+
+
+def _desktop_records() -> tuple[dict[str, dict[str, Any]], str | None]:
+    try:
+        profiles, directory = load_profiles()
+    except DesktopRegistryError as exc:
+        raise CrossHostError(str(exc)) from exc
+    hosts: dict[str, dict[str, Any]] = {}
+    used: set[str] = set()
+    for profile in profiles:
+        server_id = profile["serverId"]
+        alias = _desktop_alias(profile.get("label"), server_id, used)
+        used.add(alias)
+        hosts[alias] = {
+            "credential": {"kind": "desktop", "value": server_id},
+            "description": "",
+            "tags": [],
+            "repos": {},
+            "created_at": profile.get("createdAt"),
+            "updated_at": profile.get("updatedAt"),
+            "source": "paseo-desktop",
+            "_desktop_profile": profile,
+        }
+    return hosts, str(directory) if directory else None
+
+
+def _combined_hosts() -> tuple[dict[str, Any], dict[str, dict[str, Any]], str | None]:
+    registry = _read_registry()
+    desktop, desktop_path = _desktop_records()
+    by_server_id = {
+        record["credential"]["value"]: (alias, record)
+        for alias, record in desktop.items()
+    }
+    combined = dict(desktop)
+    for alias, local in registry["hosts"].items():
+        if not isinstance(local, dict):
+            continue
+        credential = local.get("credential")
+        kind = credential.get("kind") if isinstance(credential, dict) else None
+        server_id = credential.get("value") if kind == "desktop" else None
+        native = by_server_id.get(server_id) if isinstance(server_id, str) else None
+        if native:
+            native_alias, native_record = native
+            combined.pop(native_alias, None)
+            merged = dict(native_record)
+            for key in (
+                "description",
+                "tags",
+                "repos",
+                "created_at",
+                "updated_at",
+            ):
+                if key in local:
+                    merged[key] = local[key]
+            combined[alias] = merged
+        else:
+            copied = dict(local)
+            copied.setdefault("source", "local")
+            combined[alias] = copied
+    return registry, combined, desktop_path
+
+
+def _persistable_host(record: dict[str, Any]) -> dict[str, Any]:
+    return {
+        key: record[key]
+        for key in (
+            "credential",
+            "description",
+            "tags",
+            "repos",
+            "created_at",
+            "updated_at",
+        )
+        if key in record
+    }
+
+
 def _target_from_text(text: str, source: str) -> str:
     stripped = text.strip()
     if not stripped:
@@ -217,6 +317,16 @@ def _resolve_target(record: dict[str, Any]) -> str:
         except OSError as exc:
             raise CrossHostError(f"cannot read host target file {path}: {exc}") from exc
         return _target_from_text(text, str(path))
+    if kind == "desktop":
+        profile = record.get("_desktop_profile")
+        if not isinstance(profile, dict):
+            raise CrossHostError(
+                "Paseo Desktop host is no longer available; refresh the host list"
+            )
+        try:
+            return target_from_profile(profile)
+        except DesktopRegistryError as exc:
+            raise CrossHostError(str(exc)) from exc
     raise CrossHostError(f"unsupported host credential kind: {kind}")
 
 
@@ -232,12 +342,20 @@ def _target_kind(target: str) -> str:
     return "other"
 
 
-def _require_host(alias: str) -> tuple[dict[str, Any], dict[str, Any]]:
+def _require_host(
+    alias: str, *, for_update: bool = False
+) -> tuple[dict[str, Any], dict[str, Any]]:
     alias = _validate_alias(alias)
-    registry = _read_registry()
-    record = registry["hosts"].get(alias)
+    registry, hosts, _ = _combined_hosts()
+    record = hosts.get(alias)
     if not isinstance(record, dict):
         raise CrossHostError(f"unknown host alias: {alias}")
+    if for_update:
+        local = registry["hosts"].get(alias)
+        if not isinstance(local, dict):
+            local = _persistable_host(record)
+            registry["hosts"][alias] = local
+        record = local
     return registry, record
 
 
@@ -251,12 +369,17 @@ def _safe_host(alias: str, record: dict[str, Any], *, detail: bool) -> dict[str,
         "description": record.get("description", ""),
         "tags": record.get("tags", []),
         "credential_kind": kind,
+        "source": record.get(
+            "source", "paseo-desktop" if kind == "desktop" else "local"
+        ),
         "created_at": record.get("created_at"),
         "updated_at": record.get("updated_at"),
     }
     if detail:
         if kind in {"file", "env"}:
             safe["credential_reference"] = credential.get("value")
+        elif kind == "desktop":
+            safe["credential_reference"] = "<paseo-desktop-registry>"
         else:
             safe["credential_reference"] = "<stored-inline>"
         safe["repos"] = record.get("repos", {})
@@ -389,8 +512,8 @@ def _agent_count(payload: Any) -> int | None:
 
 def cmd_host_add(args: argparse.Namespace) -> int:
     alias = _validate_alias(args.alias)
-    registry = _read_registry()
-    if alias in registry["hosts"] and not args.force:
+    registry, hosts, _ = _combined_hosts()
+    if alias in hosts and not args.force:
         raise CrossHostError(
             f"host alias already exists: {alias}; use --force to replace it"
         )
@@ -401,7 +524,7 @@ def cmd_host_add(args: argparse.Namespace) -> int:
         if not separator or not key or not remote_path:
             raise CrossHostError("repository mappings must use KEY=REMOTE_PATH")
         repos[key] = remote_path
-    existing = registry["hosts"].get(alias, {})
+    existing = registry["hosts"].get(alias, hosts.get(alias, {}))
     now = _utc_now()
     registry["hosts"][alias] = {
         "credential": credential,
@@ -423,10 +546,10 @@ def cmd_host_add(args: argparse.Namespace) -> int:
 
 
 def cmd_host_list(args: argparse.Namespace) -> int:
-    registry = _read_registry()
+    _, hosts_by_alias, _ = _combined_hosts()
     hosts = [
         _safe_host(alias, record, detail=False)
-        for alias, record in sorted(registry["hosts"].items())
+        for alias, record in sorted(hosts_by_alias.items())
     ]
     if args.json:
         _emit_json(hosts)
@@ -459,20 +582,35 @@ def cmd_host_remove(args: argparse.Namespace) -> int:
     alias = _validate_alias(args.alias)
     if not args.yes:
         raise CrossHostError("host removal requires --yes")
-    registry = _read_registry()
+    registry, hosts, _ = _combined_hosts()
     if alias not in registry["hosts"]:
+        if alias in hosts:
+            raise CrossHostError(
+                f"host '{alias}' is managed by Paseo Desktop; remove it in Paseo"
+            )
         raise CrossHostError(f"unknown host alias: {alias}")
+    was_desktop_override = (
+        registry["hosts"][alias].get("credential", {}).get("kind") == "desktop"
+    )
     del registry["hosts"][alias]
     _write_registry(registry)
     if args.json:
-        _emit_json({"removed": alias})
+        _emit_json(
+            {
+                "removed": alias,
+                "host_remains_in_paseo": was_desktop_override,
+            }
+        )
     else:
-        print(f"removed host alias '{alias}'")
+        if was_desktop_override:
+            print(f"cleared local overrides for Paseo Desktop host '{alias}'")
+        else:
+            print(f"removed host alias '{alias}'")
     return 0
 
 
 def cmd_path_set(args: argparse.Namespace) -> int:
-    registry, record = _require_host(args.alias)
+    registry, record = _require_host(args.alias, for_update=True)
     repos = record.setdefault("repos", {})
     if not isinstance(repos, dict):
         raise CrossHostError(f"invalid repository mappings for host: {args.alias}")
@@ -504,7 +642,7 @@ def cmd_path_get(args: argparse.Namespace) -> int:
 
 
 def cmd_path_remove(args: argparse.Namespace) -> int:
-    registry, record = _require_host(args.alias)
+    registry, record = _require_host(args.alias, for_update=True)
     repos = record.get("repos", {})
     if not isinstance(repos, dict) or args.key not in repos:
         raise CrossHostError(
@@ -564,20 +702,18 @@ def _probe_one(alias: str, record: dict[str, Any], timeout: float) -> dict[str, 
 
 
 def cmd_probe(args: argparse.Namespace) -> int:
-    registry = _read_registry()
-    aliases = args.aliases or sorted(registry["hosts"])
+    _, hosts, _ = _combined_hosts()
+    aliases = args.aliases or sorted(hosts)
     for alias in aliases:
         _validate_alias(alias)
-        if alias not in registry["hosts"]:
+        if alias not in hosts:
             raise CrossHostError(f"unknown host alias: {alias}")
     if not aliases:
         raise CrossHostError("no hosts configured")
     workers = min(max(1, args.workers), len(aliases))
     with concurrent.futures.ThreadPoolExecutor(max_workers=workers) as executor:
         futures = {
-            alias: executor.submit(
-                _probe_one, alias, registry["hosts"][alias], args.timeout
-            )
+            alias: executor.submit(_probe_one, alias, hosts[alias], args.timeout)
             for alias in aliases
         }
         results = [futures[alias].result() for alias in aliases]
@@ -615,9 +751,16 @@ def cmd_exec(args: argparse.Namespace) -> int:
 
 
 def cmd_doctor(args: argparse.Namespace) -> int:
+    registry, hosts, desktop_path = _combined_hosts()
+    desktop_hosts = sum(
+        record.get("source") == "paseo-desktop" for record in hosts.values()
+    )
     checks: dict[str, Any] = {
         "registry": str(_registry_path()),
-        "configured_hosts": len(_read_registry()["hosts"]),
+        "configured_hosts": len(hosts),
+        "local_registry_hosts": len(registry["hosts"]),
+        "paseo_desktop_hosts": desktop_hosts,
+        "paseo_desktop_registry": desktop_path,
         "paseo_binary": None,
         "paseo_version": None,
         "capabilities": {},
@@ -641,6 +784,7 @@ def cmd_doctor(args: argparse.Namespace) -> int:
     else:
         print(f"registry: {checks['registry']}")
         print(f"configured hosts: {checks['configured_hosts']}")
+        print(f"Paseo Desktop hosts: {checks['paseo_desktop_hosts']}")
         print(f"paseo: {checks['paseo_binary'] or 'not found'}")
         print(f"version: {checks['paseo_version'] or 'unknown'}")
         print(f"compatible: {'yes' if checks['ok'] else 'no'}")
@@ -655,7 +799,9 @@ def build_parser() -> argparse.ArgumentParser:
     )
     subparsers = parser.add_subparsers(dest="command", required=True)
 
-    host_parser = subparsers.add_parser("host", help="Manage private host aliases")
+    host_parser = subparsers.add_parser(
+        "host", help="Discover Paseo Desktop hosts and manage local aliases"
+    )
     host_subparsers = host_parser.add_subparsers(dest="host_command", required=True)
 
     add = host_subparsers.add_parser("add", help="Add or replace a host alias")
@@ -674,7 +820,9 @@ def build_parser() -> argparse.ArgumentParser:
     add.add_argument("--json", action="store_true")
     add.set_defaults(handler=cmd_host_add)
 
-    list_hosts = host_subparsers.add_parser("list", help="List aliases without targets")
+    list_hosts = host_subparsers.add_parser(
+        "list", help="List Paseo Desktop hosts and local aliases without targets"
+    )
     list_hosts.add_argument("--json", action="store_true")
     list_hosts.set_defaults(handler=cmd_host_list)
 

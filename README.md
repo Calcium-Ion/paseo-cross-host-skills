@@ -4,6 +4,7 @@ Public Codex plugin for operating multiple Paseo daemons without modifying Paseo
 Task handoff is included, but the plugin covers the broader cross-host lifecycle:
 
 - Private host aliases and repository path mappings
+- Automatic, read-only discovery of hosts already paired in Paseo Desktop
 - Fleet reachability checks
 - Remote agent listing, launch, inspection, logs, follow-ups, waiting, and interruption
 - Remote workspace creation and repository cloning
@@ -26,9 +27,14 @@ Start a new Codex task after installation, then invoke `$paseo-cross-host`.
 
 ## Configure
 
-Pair the destination daemon with `paseo daemon pair --json`. Keep the resulting target private.
-The skill supports credentials stored in a protected file, an environment variable, or its local
-user-only registry. Host-specific configuration is never part of this repository.
+Hosts already shown in Paseo Desktop are discovered automatically. The helper reads Paseo's
+Chromium local-storage registry without modifying it and never copies relay public keys or
+passwords into its own registry.
+
+For CLI-only machines, pair the destination daemon with `paseo daemon pair --json`. Keep the
+resulting target private. The skill supports credentials stored in a protected file, an environment
+variable, or its local user-only registry. Host-specific configuration is never part of this
+repository.
 
 Example requests:
 

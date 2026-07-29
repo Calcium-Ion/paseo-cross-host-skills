@@ -90,11 +90,50 @@ elif args == ["ls", "--global", "--json"]:
     print(json.dumps({"agents": [{"id": "one"}, {"id": "two"}]}))
 else:
     log_path = os.environ.get("FAKE_PASEO_LOG")
-    payload = {"args": args, "target": os.environ.get("PASEO_HOST")}
+    payload = {
+        "args": args,
+        "target": os.environ.get("PASEO_HOST"),
+        "scope": {
+            name: os.environ.get(name)
+            for name in (
+                "PASEO_ACTIVITY_TOKEN",
+                "PASEO_AGENT_ID",
+                "PASEO_BRANCH_NAME",
+                "PASEO_CALLER_AGENT_ID",
+                "PASEO_PARENT_AGENT_ID",
+                "PASEO_SCRIPTNAME",
+                "PASEO_TERMINAL_ACTIVITY_URL",
+                "PASEO_TERMINAL_ID",
+                "PASEO_WORKSPACE_ID",
+                "PASEO_WORKTREE_PATH",
+                "PASEO_WORKTREE_PORT",
+            )
+        },
+    }
     if log_path:
         with open(log_path, "w", encoding="utf-8") as handle:
             json.dump(payload, handle)
-    print(json.dumps(payload))
+    if args and args[0] == "run":
+        print("Preparing remote agent")
+        print("Created workspace workspace-remote - remote-project", file=sys.stderr)
+        print(
+            "Tip: pass --workspace <id> (or set PASEO_WORKSPACE_ID) "
+            "to run in an existing workspace.",
+            file=sys.stderr,
+        )
+        print(
+            json.dumps(
+                {
+                    "agentId": "agent-remote",
+                    "status": "running",
+                    "provider": "codex",
+                    "cwd": "/remote/project",
+                    "title": "remote task",
+                }
+            )
+        )
+    else:
+        print(json.dumps(payload))
 """
 
 
@@ -179,6 +218,50 @@ class CrossHostCliTests(unittest.TestCase):
         self.assertEqual(override.returncode, 2)
         self.assertEqual(stop.returncode, 2)
         self.assertEqual(allowed.returncode, 0, allowed.stderr)
+
+    def test_remote_run_clears_local_scope_and_returns_pure_json(self) -> None:
+        target = "tcp://builder:6767?password=secret"
+        self.add_host(alias="dev", target=target)
+        self.env.update(
+            {
+                "PASEO_ACTIVITY_TOKEN": "local-activity",
+                "PASEO_AGENT_ID": "local-agent",
+                "PASEO_BRANCH_NAME": "local-branch",
+                "PASEO_CALLER_AGENT_ID": "local-caller",
+                "PASEO_PARENT_AGENT_ID": "local-parent",
+                "PASEO_SCRIPTNAME": "local-script",
+                "PASEO_TERMINAL_ACTIVITY_URL": "http://localhost/activity",
+                "PASEO_TERMINAL_ID": "local-terminal",
+                "PASEO_WORKSPACE_ID": "local-workspace",
+                "PASEO_WORKTREE_PATH": "/local/worktree",
+                "PASEO_WORKTREE_PORT": "4321",
+            }
+        )
+
+        result = self.run_cli(
+            "exec",
+            "dev",
+            "--",
+            "run",
+            "--background",
+            "--json",
+            "--cwd",
+            "/remote/project",
+            "Do the work",
+        )
+
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stderr, "")
+        payload = json.loads(result.stdout)
+        self.assertEqual(payload["host"], "dev")
+        self.assertEqual(payload["agentId"], "agent-remote")
+        self.assertEqual(payload["workspaceId"], "workspace-remote")
+        self.assertEqual(payload["status"], "running")
+        self.assertNotIn("Preparing remote agent", result.stdout)
+        self.assertNotIn("Tip:", result.stdout)
+        logged = json.loads(self.log.read_text(encoding="utf-8"))
+        self.assertEqual(logged["target"], target)
+        self.assertTrue(all(value is None for value in logged["scope"].values()))
 
     def test_target_file_and_probe(self) -> None:
         pairing = self.base / "pairing.json"

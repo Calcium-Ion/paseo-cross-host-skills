@@ -7,6 +7,7 @@ Task handoff is included, but the plugin covers the broader cross-host lifecycle
 - Automatic, read-only discovery of hosts already paired in Paseo Desktop
 - Fleet reachability checks
 - Remote agent listing, launch, inspection, logs, follow-ups, waiting, and interruption
+- Context-isolated remote launches with stable agent/workspace JSON identifiers
 - Remote workspace creation and repository cloning
 - Remote workspace script and advanced Paseo CLI operations
 - Self-contained task handoff between independent daemons

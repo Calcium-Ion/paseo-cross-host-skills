@@ -29,6 +29,22 @@ APP_NAME = "paseo-cross-host"
 CONFIG_VERSION = 1
 ALIAS_RE = re.compile(r"^[A-Za-z0-9][A-Za-z0-9._-]{0,63}$")
 ENV_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
+RUN_WORKSPACE_RE = re.compile(r"(?m)^(?:Created|Using) workspace\s+(\S+)")
+
+REMOTE_CONTEXT_ENV = frozenset(
+    {
+        "PASEO_ACTIVITY_TOKEN",
+        "PASEO_AGENT_ID",
+        "PASEO_BRANCH_NAME",
+        "PASEO_SCRIPTNAME",
+        "PASEO_TERMINAL_ACTIVITY_URL",
+        "PASEO_TERMINAL_ID",
+        "PASEO_WORKSPACE_ID",
+        "PASEO_WORKTREE_PATH",
+        "PASEO_WORKTREE_PORT",
+    }
+)
+REMOTE_CONTEXT_PREFIXES = ("PASEO_CALLER_", "PASEO_PARENT_")
 
 ALLOWED_TOP_LEVEL = {
     "agent",
@@ -436,6 +452,9 @@ def _run_paseo(
 ) -> subprocess.CompletedProcess[str]:
     environment = os.environ.copy()
     if target is not None:
+        for name in tuple(environment):
+            if name in REMOTE_CONTEXT_ENV or name.startswith(REMOTE_CONTEXT_PREFIXES):
+                environment.pop(name, None)
         environment["PASEO_HOST"] = target
     return subprocess.run(
         [_paseo_binary(), *paseo_args],
@@ -444,6 +463,112 @@ def _run_paseo(
         text=True,
         env=environment,
         timeout=timeout,
+    )
+
+
+def _command_uses_json(values: list[str]) -> bool:
+    for index, value in enumerate(values):
+        if value == "--json" or value == "--format=json":
+            return True
+        if value == "--format" and index + 1 < len(values):
+            return values[index + 1] == "json"
+    return False
+
+
+def _run_command_index(values: list[str]) -> int | None:
+    if values and values[0] == "run":
+        return 0
+    if len(values) > 1 and values[:2] == ["agent", "run"]:
+        return 1
+    return None
+
+
+def _option_value(values: list[str], option: str) -> str | None:
+    prefix = f"{option}="
+    for index, value in enumerate(values):
+        if value.startswith(prefix):
+            candidate = value[len(prefix) :].strip()
+            return candidate or None
+        if value == option and index + 1 < len(values):
+            candidate = values[index + 1].strip()
+            return candidate or None
+    return None
+
+
+def _parse_json_document(text: str) -> Any:
+    stripped = text.strip()
+    if not stripped:
+        raise CrossHostError("Paseo returned no JSON output")
+    try:
+        return json.loads(stripped)
+    except json.JSONDecodeError:
+        pass
+
+    decoder = json.JSONDecoder()
+    candidates: list[tuple[int, Any]] = []
+    for match in re.finditer(r"[\[{]", text):
+        try:
+            value, end = decoder.raw_decode(text, match.start())
+        except json.JSONDecodeError:
+            continue
+        candidates.append((end - match.start(), value))
+    if not candidates:
+        raise CrossHostError("Paseo returned invalid JSON output")
+    return max(candidates, key=lambda candidate: candidate[0])[1]
+
+
+def _run_workspace_id(
+    paseo_args: list[str], payload: dict[str, Any], stderr: str
+) -> str | None:
+    for key in ("workspaceId", "workspace_id"):
+        value = payload.get(key)
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    workspace = payload.get("workspace")
+    if isinstance(workspace, dict):
+        value = workspace.get("id") or workspace.get("workspaceId")
+        if isinstance(value, str) and value.strip():
+            return value.strip()
+    explicit = _option_value(paseo_args, "--workspace")
+    if explicit:
+        return explicit
+    matches = RUN_WORKSPACE_RE.findall(stderr)
+    return matches[-1] if matches else None
+
+
+def _normalize_run_json(
+    alias: str,
+    paseo_args: list[str],
+    completed: subprocess.CompletedProcess[str],
+) -> dict[str, Any]:
+    payload = _parse_json_document(completed.stdout)
+    if not isinstance(payload, dict):
+        raise CrossHostError("Paseo run returned JSON that is not an object")
+    agent_id = payload.get("agentId") or payload.get("agent_id") or payload.get("id")
+    if not isinstance(agent_id, str) or not agent_id.strip():
+        raise CrossHostError("Paseo run JSON did not include an agent ID")
+    workspace_id = _run_workspace_id(paseo_args, payload, completed.stderr)
+    if not workspace_id:
+        raise CrossHostError(
+            f"Paseo created agent {agent_id}, but its workspace ID could not be determined"
+        )
+    result: dict[str, Any] = {
+        "host": alias,
+        "agentId": agent_id.strip(),
+        "workspaceId": workspace_id,
+    }
+    for key in ("status", "provider", "cwd", "title"):
+        if key in payload:
+            result[key] = payload[key]
+    return result
+
+
+def _should_normalize_run_json(values: list[str]) -> bool:
+    run_index = _run_command_index(values)
+    return (
+        run_index is not None
+        and _command_uses_json(values)
+        and _option_value(values[run_index + 1 :], "--output-schema") is None
     )
 
 
@@ -743,6 +868,9 @@ def cmd_exec(args: argparse.Namespace) -> int:
         raise CrossHostError(
             f"remote Paseo command timed out after {args.timeout}s"
         ) from exc
+    if completed.returncode == 0 and _should_normalize_run_json(paseo_args):
+        _emit_json(_normalize_run_json(args.alias, paseo_args, completed))
+        return 0
     if completed.stdout:
         sys.stdout.write(_redact(completed.stdout, target))
     if completed.stderr:

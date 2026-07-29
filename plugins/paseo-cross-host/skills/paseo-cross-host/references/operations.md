@@ -7,7 +7,8 @@ python3 "$SKILL_DIR/scripts/paseo_cross_host.py" exec <alias> -- <paseo argument
 ```
 
 It sets `PASEO_HOST` only for the child process, never invokes a shell, rejects nested `--host`
-arguments, and redacts the resolved target from output.
+arguments, removes ambient local caller/workspace context, and redacts the resolved target from
+output.
 
 ## Fleet and provider inspection
 
@@ -38,6 +39,9 @@ python3 "$SKILL_DIR/scripts/paseo_cross_host.py" exec mac-mini -- \
   send --no-wait --json <id> "<follow-up>"
 python3 "$SKILL_DIR/scripts/paseo_cross_host.py" exec mac-mini -- wait <id> --json
 ```
+
+The successful start result is a single JSON object with `host`, `agentId`, `workspaceId`, and the
+available Paseo run metadata. Workspace creation hints are not mixed into JSON output.
 
 Stopping, archiving, deleting, reloading, detaching, changing modes, and metadata updates require
 `--allow-destructive` and an explicit user request.

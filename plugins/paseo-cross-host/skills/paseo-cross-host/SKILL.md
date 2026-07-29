@@ -76,8 +76,9 @@ If the preferences file is missing, use sensible defaults and tell the user once
 
 ## Execute remotely
 
-Pass Paseo arguments after `--`. The helper injects `PASEO_HOST`, rejects a caller-supplied `--host`,
-and redacts the stored target from output:
+Pass Paseo arguments after `--`. The helper injects `PASEO_HOST`, removes local
+caller/parent/workspace/terminal scope variables, rejects a caller-supplied `--host`, and redacts the
+stored target from output:
 
 ```bash
 python3 "$SKILL_DIR/scripts/paseo_cross_host.py" exec mac-mini -- \
@@ -85,7 +86,8 @@ python3 "$SKILL_DIR/scripts/paseo_cross_host.py" exec mac-mini -- \
 ```
 
 For a new agent, preserve the user's task semantics and return the destination alias, agent ID, and
-workspace ID:
+workspace ID. A successful `run --json` emits only one normalized JSON object; Paseo's workspace
+progress and hint text are consumed internally:
 
 ```bash
 python3 "$SKILL_DIR/scripts/paseo_cross_host.py" exec mac-mini -- \
@@ -93,6 +95,15 @@ python3 "$SKILL_DIR/scripts/paseo_cross_host.py" exec mac-mini -- \
   --provider <resolved-provider> \
   --label cross_host.operation=run \
   "<task>"
+```
+
+```json
+{
+  "host": "mac-mini",
+  "agentId": "<agent-id>",
+  "workspaceId": "<workspace-id>",
+  "status": "running"
+}
 ```
 
 Use `inspect`, `logs`, `send`, or `wait` through the same wrapper for subsequent work. Do not poll a

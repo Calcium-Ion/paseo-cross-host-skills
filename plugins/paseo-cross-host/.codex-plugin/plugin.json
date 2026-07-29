@@ -1,6 +1,6 @@
 {
   "name": "paseo-cross-host",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Operate and coordinate Paseo agents, workspaces, scripts, and task handoffs across configured hosts.",
   "author": {
     "name": "Calcium-Ion",
